@@ -57,9 +57,6 @@ window.__GPL_GAME_ID = null;
     return origAddEventListener.call(this, type, listener, options);
   };
   console.log("[PathLogger] Intercepted Websockets");
-  WebSocket.prototype.addEventListener.toString = () =>
-    // This is likely unnecessary
-    "function addEventListener() { [native code] }";
 })();
 
 const SETTINGS_KEY = "pl_settings_v2";
@@ -572,6 +569,7 @@ let inGame = false;
 let route: Point[][] = [];
 let mapState = "";
 let lastObservedSpawn: Point | null = null;
+let recordingRound: number | null = null;
 
 const isGamePage = () => {
   const path = location.pathname;
@@ -635,6 +633,12 @@ const getGameID = () => {
 };
 
 const getRoundNumber = () => {
+  const newEl = document.querySelector('[data-qa="current-round-number"]');
+  if (newEl?.textContent) {
+    const n = parseInt(newEl.textContent.trim(), 10);
+    if (!Number.isNaN(n)) return n;
+  }
+
   const spEl = document.querySelector("[data-qa=round-number] :nth-child(2)");
   if (spEl) return parseInt(spEl.innerHTML);
 
@@ -663,10 +667,13 @@ const onMove = (sv: google.maps.StreetViewPanorama) => {
     pos.lng.toFixed(5),
   );
 
-  // Result visible? Update spawn buffer but do not block, allowing the background movement to be recorded
+  // Result visible? Only refresh the spawn buffer for the next round.
+  // Never start recording here: background pano loads fire position_changed
+  // without the user moving, which used to overwrite round 1 on refresh.
   if (resultShown()) {
     lastObservedSpawn = pos;
     console.log("Reset Spawn Point, Results Screen Detected!");
+    return;
   }
 
   // Spectating? Stop.
@@ -677,6 +684,8 @@ const onMove = (sv: google.maps.StreetViewPanorama) => {
   if (!inGame) {
     console.log("[PathLogger] Recording started for new round/game");
     inGame = true;
+    // Capture the round now (HUD is valid mid-round, gone on final).
+    recordingRound = getRoundNumber();
     // Use buffered spawn point as point 0
     route = lastObservedSpawn ? [[lastObservedSpawn]] : [[]];
   }
@@ -733,22 +742,40 @@ const onMapUpdate = (map: google.maps.Map) => {
 
     // SAVE Logic
     if (inGame) {
-      const rNum = getRoundNumber();
-      console.log("[PathLogger] Saving path for Round " + rNum);
-      const saveID = currentGameID + "-" + rNum;
-      const simplifiedRoute = route.map((segment) => rdp(segment, RDP_EPSILON));
-      const encoded = simplifiedRoute.map((p) =>
-        google.maps.geometry.encoding.encodePath(
-          p.map((x) => new google.maps.LatLng(x)),
-        ),
-      );
-      saveToStorage(saveID, encoded);
+      const totalPoints = route.reduce((a, s) => a + s.length, 0);
+      let totalDist = 0;
+      route.forEach((seg) => {
+        for (let i = 1; i < seg.length; i++)
+          totalDist += getDistMeters(seg[i - 1], seg[i]);
+      });
+      if (totalPoints < 2 || totalDist < 1) {
+        console.log(
+          "[PathLogger] Skipping save: route empty/tiny, not overwriting.",
+        );
+        inGame = false;
+        route = [];
+        recordingRound = null;
+      } else {
+        const rNum = recordingRound ?? getRoundNumber();
+        console.log("[PathLogger] Saving path for Round " + rNum);
+        const saveID = currentGameID + "-" + rNum;
+        const simplifiedRoute = route.map((segment) =>
+          rdp(segment, RDP_EPSILON),
+        );
+        const encoded = simplifiedRoute.map((p) =>
+          google.maps.geometry.encoding.encodePath(
+            p.map((x) => new google.maps.LatLng(x)),
+          ),
+        );
+        saveToStorage(saveID, encoded);
 
-      const ts = JSON.parse(localStorage.timestamps || "{}");
-      ts[currentGameID] = Date.now();
-      localStorage.timestamps = JSON.stringify(ts);
+        const ts = JSON.parse(localStorage.timestamps || "{}");
+        ts[currentGameID] = Date.now();
+        localStorage.timestamps = JSON.stringify(ts);
 
-      inGame = false;
+        inGame = false;
+        recordingRound = null;
+      }
     }
 
     // RENDER
