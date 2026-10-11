@@ -495,22 +495,52 @@ const rdp = (points: Point[], epsilon: number): Point[] => {
     return [points[0], points[end]];
   }
 };
+const evictOldestGame = (): boolean => {
+  let ts: Record<string, number> = {};
+  try {
+    ts = JSON.parse(localStorage.getItem("timestamps") || "{}");
+  } catch {
+    ts = {};
+  }
+  const oldest = Object.entries(ts).sort((a, b) => a[1] - b[1])[0];
+  if (!oldest) return false;
+  const oldestID = oldest[0];
+  delete ts[oldestID];
+  // Collect first: removing while iterating localStorage by index skips keys.
+  const toRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith(oldestID)) toRemove.push(k);
+  }
+  toRemove.forEach((k) => localStorage.removeItem(k));
+  localStorage.setItem("timestamps", JSON.stringify(ts));
+  return true;
+};
+
 const saveToStorage = (key: string, value: any) => {
   const val = JSON.stringify(value);
-  while (JSON.stringify(localStorage).length + val.length > 5242880) {
-    const ts = JSON.parse(localStorage.getItem("timestamps") || "{}");
-    const oldest = Object.entries(ts as Record<string, number>).sort(
-      (a, b) => a[1] - b[1],
-    )[0];
-    if (!oldest) break;
-    delete ts[oldest[0]];
-    Object.keys(localStorage).forEach((k) => {
-      if (k.startsWith(oldest[0])) localStorage.removeItem(k);
-    });
-    localStorage.setItem("timestamps", JSON.stringify(ts));
+  // Optimistic write: steady-state cost is one setItem. Eviction only runs
+  // when the browser actually reports quota exceeded.
+  while (true) {
+    try {
+      localStorage.setItem(key, val);
+      return;
+    } catch (e) {
+      const err = e as { name?: string; code?: number };
+      const isQuota =
+        err?.name === "QuotaExceededError" ||
+        err?.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+        err?.code === 22;
+      if (!isQuota || !evictOldestGame()) {
+        console.warn(
+          "[PathLogger] Storage full and nothing evictable, dropping save for " +
+            key,
+        );
+        return;
+      }
+    }
   }
-  localStorage.setItem(key, val);
-};
+}
 
 const decodePath = (encoded: string): google.maps.LatLng[] => {
   if (window.google?.maps?.geometry?.encoding) {
