@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => ({
       userscript: {
         name: "GeoGuessr Path Logger Plus",
         namespace: "Odinman9847",
-        version: "1.5.2",
+        version: "1.5.3",
         description:
           "The 2026 Path Logger Upgrade. Now with duels support, customization, gradients, RDP smoothing, fixed bugs, and more.",
         author: "Odinman9847",

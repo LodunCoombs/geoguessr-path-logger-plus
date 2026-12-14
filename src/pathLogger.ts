@@ -214,7 +214,7 @@ style.innerHTML = `
         .pl-switch input:checked + .pl-slider-round { background: var(--pl-blue); }
         .pl-switch input:checked + .pl-slider-round:before { transform: translateX(24px); }
     `;
-document.head.appendChild(style);
+(document.head ?? document.documentElement).appendChild(style);
 
 const backdrop = document.createElement("div");
 // What's the id for?
@@ -440,7 +440,7 @@ const uiObserver = new MutationObserver(() => {
     }
   }
 });
-uiObserver.observe(document.body, { childList: true, subtree: true });
+uiObserver.observe(document.documentElement, { childList: true, subtree: true });
 
 // --- PART 2: MAP LOGIC ---
 console.log("[PathLogger] Step 2: Map Logic Initializing...");
