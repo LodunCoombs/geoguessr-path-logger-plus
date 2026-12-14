@@ -415,7 +415,7 @@ const injectUI = () => {
 
 const injectButton = () => {
   const headerRight = document.querySelector(
-    "[class*=header-desktop_desktopSectionRight__]",
+    "[class*=desktopSectionRight]",
   );
   if (headerRight && !document.getElementById("pl-settings-btn")) {
     const btn = document.createElement("div");
@@ -432,7 +432,13 @@ const injectButton = () => {
 const uiObserver = new MutationObserver(() => {
   injectButton();
   if (resultShown() && capturedMap) {
-    const currentState = `true-${isGameFinished()}`;
+    // On the World history screen, selecting a different game changes the
+    // displayed scores but not the finished flag; include them so the
+    // change triggers a re-render instead of "already rendered".
+    const histFp = isWorldHistoryShown()
+      ? (getRoundScoreFingerprint()?.join("|") ?? "")
+      : "";
+    const currentState = `true-${isGameFinished()}-${histFp}`;
     if (hasRenderedResult !== currentState) {
       setTimeout(() => {
         if (capturedMap) onMapUpdate(capturedMap);
@@ -600,6 +606,16 @@ let route: Point[][] = [];
 let mapState = "";
 let lastObservedSpawn: Point | null = null;
 let recordingRound: number | null = null;
+let lastWorldRoundSeen = 0;
+
+const isWorldPage = () =>
+  location.pathname === "/world" || location.pathname.startsWith("/world/");
+
+// World history / landing summary: shows a finished game's scores + map
+// with a Play button, and no panorama (unlike Street View/review/final).
+const isWorldHistoryShown = () =>
+  !!document.querySelector('[data-qa="world-play-button"]') &&
+  !document.querySelector('[data-qa="panorama"]');
 
 const isGamePage = () => {
   const path = location.pathname;
@@ -609,7 +625,8 @@ const isGamePage = () => {
     path.includes("/game/") ||
     path.includes("/duels/") ||
     path.includes("/multiplayer") ||
-    path.includes("/summary")
+    path.includes("/summary") ||
+    isWorldPage()
   );
 };
 
@@ -618,6 +635,12 @@ const resultShown = () => {
   if (document.querySelector('[data-qa="result-view-bottom"]')) return true;
   // Duels Round Result
   if (document.querySelector('[data-qa="round-result"]')) return true;
+  // World Round Result (pathname stays /world on the review screen)
+  if (document.querySelector('[data-qa="world-round-result"]')) return true;
+  // World Final Screen (all 5 rounds; world-end-new-game / world-end-exit)
+  if (document.querySelector('[data-qa="end-screen-breakdown"]')) return true;
+  // World history/landing summary of a finished game
+  if (isWorldHistoryShown()) return true;
   // Updated class fallback (Changed from round-score-2_root to round-score_root)
   if (document.querySelector('[class*="round-score_root"]')) return true;
   if (location.href.includes("results") || location.href.includes("summary"))
@@ -628,6 +651,10 @@ const resultShown = () => {
 const isGameFinished = () => {
   if (location.href.includes("results") || location.href.includes("summary"))
     return true;
+  // World final screen after round 5
+  if (document.querySelector('[data-qa="end-screen-breakdown"]')) return true;
+  // World history summary shows a finished game
+  if (isWorldHistoryShown()) return true;
   if (
     document.querySelector('[data-qa="play-again-button"]') ||
     document.querySelector('[class*="play-again-button"]')
@@ -648,10 +675,51 @@ const isSpectating = () => {
   return false;
 };
 
+// World runs last 5 rounds on the same /world page. A new run (via
+// world-end-new-game, staying on /world) resets the HUD round to 1.
+// Detect that from the raw HUD text (absent on review/final screens, where
+// getRoundNumber() would otherwise default to 1 and look like a reset).
+const checkWorldSessionReset = () => {
+  if (!isWorldPage()) return;
+  const hudText = document
+    .querySelector('[data-qa="current-round-number"]')
+    ?.textContent?.trim();
+  const hudRound = hudText ? parseInt(hudText, 10) : NaN;
+  if (Number.isNaN(hudRound)) return;
+  if (
+    hudRound < lastWorldRoundSeen &&
+    window.__GPL_GAME_ID?.startsWith("world-")
+  ) {
+    window.__GPL_GAME_ID = "world-" + Date.now().toString(36);
+    console.log(
+      "[PathLogger] New World session ID generated:",
+      window.__GPL_GAME_ID,
+    );
+  }
+  lastWorldRoundSeen = hudRound;
+};
+
 const getGameID = () => {
   const urlMatch = location.href.match(/\w{15,}/);
   if (urlMatch && !location.pathname.includes("multiplayer")) {
     return urlMatch[0];
+  }
+  // World mode has no game ID in the URL. Use a generated per-session ID
+  // so rounds group together and don't collide with other World sessions
+  // under the shared "unknown_game" bucket.
+  if (isWorldPage()) {
+    checkWorldSessionReset();
+    if (window.__GPL_GAME_ID?.startsWith("world-")) {
+      return window.__GPL_GAME_ID;
+    }
+    if (!window.__GPL_GAME_ID) {
+      window.__GPL_GAME_ID = "world-" + Date.now().toString(36);
+      console.log(
+        "[PathLogger] World session ID generated:",
+        window.__GPL_GAME_ID,
+      );
+    }
+    return window.__GPL_GAME_ID;
   }
   if (window.__GPL_GAME_ID) {
     return window.__GPL_GAME_ID;
@@ -677,6 +745,29 @@ const getRoundNumber = () => {
   // Default to round 1.
   // Duels don't recieve the current round number through WebSockets until round 2 and after.
   return 1;
+};
+
+// Fingerprint of the scores currently displayed in the rounds-status HUD
+// (e.g. ["13,439", "21,425", ...]). The final screen and the history
+// summary render identical <li> texts for a game, so this identifies a
+// World session in history where no GeoGuessr game ID is available.
+// Consistency matters, not exact parsing.
+const getRoundScoreFingerprint = (): string[] | null => {
+  const status = document.querySelector('[data-qa="rounds-status"]');
+  if (!status) return null;
+  const texts = [...status.querySelectorAll('[data-qa="round"]')].map(
+    (li) => li.textContent?.trim().replace(/\s+/g, "") ?? "",
+  );
+  return texts.length ? texts : null;
+};
+
+const storeScoreFingerprint = (gameID: string, fp: string[] | null) => {
+  if (!fp || !fp.length) return;
+  const key = gameID + "-scores";
+  const value = JSON.stringify(fp);
+  if (localStorage.getItem(key) !== value) {
+    saveToStorage(key, fp);
+  }
 };
 
 const onMove = (sv: google.maps.StreetViewPanorama) => {
@@ -733,19 +824,30 @@ const onMove = (sv: google.maps.StreetViewPanorama) => {
 
 const onMapUpdate = (map: google.maps.Map) => {
   const google = window.google;
-  console.log("[PathLogger] map idle event triggered");
+  // console.log("[PathLogger] map idle event triggered"); // silenced: fires constantly on map idle
+  checkWorldSessionReset();
   if (!isGamePage()) {
-    console.log("Not a Game Page, or map invalid! Not rendering path.");
+    // console.log("Not a Game Page, or map invalid! Not rendering path."); // silenced: spammy on non-game pages
     return;
   } else {
-    console.log("Game page detected!");
+    // console.log("Game page detected!"); // silenced: spammy on every idle
   }
 
   const actResultShown = resultShown();
 
   if (actResultShown) {
     const isFinished = isGameFinished();
-    const resultState = `${actResultShown}-${isFinished}`;
+    const histFp = isWorldHistoryShown()
+      ? (getRoundScoreFingerprint()?.join("|") ?? "")
+      : "";
+    const resultState = `${actResultShown}-${isFinished}-${histFp}`;
+
+    // Remember this World session's displayed scores (final screen gives
+    // the canonical full tuple). Not on the history screen: the session
+    // being viewed there may not be the current generated ID.
+    if (isWorldPage() && !isWorldHistoryShown()) {
+      storeScoreFingerprint(getGameID(), getRoundScoreFingerprint());
+    }
 
     if (hasRenderedResult === resultState) {
       console.log(
@@ -758,7 +860,10 @@ const onMapUpdate = (map: google.maps.Map) => {
     hasRenderedResult = "";
   }
 
-  const newState = `${inGame}-${actResultShown}-${isGameFinished()}-${getRoundNumber()}`;
+  const histFp2 = isWorldHistoryShown()
+    ? (getRoundScoreFingerprint()?.join("|") ?? "")
+    : "";
+  const newState = `${inGame}-${actResultShown}-${isGameFinished()}-${getRoundNumber()}-${histFp2}`;
   if (newState === mapState) return;
   mapState = newState;
 
@@ -769,6 +874,10 @@ const onMapUpdate = (map: google.maps.Map) => {
     console.log("[PathLogger] Result state detected! Rendering paths...");
     const settings = state;
     const currentGameID = getGameID();
+    // Capture before the save block clears recordingRound. On World review
+    // screens the round HUD is often gone, so getRoundNumber() defaults
+    // to 1 and would look up the wrong key (e.g. world-...-1 instead of -4).
+    const roundToRender = recordingRound ?? getRoundNumber();
 
     // SAVE Logic
     if (inGame) {
@@ -810,11 +919,53 @@ const onMapUpdate = (map: google.maps.Map) => {
 
     // RENDER
 
-    const keysToShow = isGameFinished()
-      ? Object.keys(localStorage).filter(
-          (k) => k.startsWith(currentGameID) && !k.includes("timestamp"),
-        )
-      : [currentGameID + "-" + getRoundNumber()];
+    let keysToShow: string[];
+    if (isGameFinished()) {
+      const keysFor = (id: string) =>
+        Object.keys(localStorage)
+          .filter(
+            (k) =>
+              k.startsWith(id) &&
+              !k.includes("timestamp") &&
+              !k.endsWith("-scores"),
+          )
+          .sort(
+            (a, b) =>
+              parseInt(a.slice(id.length + 1), 10) -
+              parseInt(b.slice(id.length + 1), 10),
+          );
+      keysToShow = keysFor(currentGameID);
+      // World history: if displayed scores fingerprint-match exactly one
+      // stored session, show that session (selecting an older game
+      // included). Ambiguous (e.g. 5,000 every round in two sessions)
+      // matches nothing rather than risking the wrong game's routes.
+      // With no confident match after a reload, nothing is drawn.
+      if (isWorldPage()) {
+        const displayedFp = getRoundScoreFingerprint();
+        if (displayedFp) {
+          const matchingIds: string[] = [];
+          Object.keys(localStorage).forEach((k) => {
+            if (!k.endsWith("-scores")) return;
+            try {
+              const stored = JSON.parse(
+                localStorage.getItem(k) || "[]",
+              ) as unknown;
+              if (JSON.stringify(stored) === JSON.stringify(displayedFp)) {
+                matchingIds.push(k.slice(0, -"-scores".length));
+              }
+            } catch {
+              /* ignore */
+            }
+          });
+          if (matchingIds.length === 1) {
+            const matched = keysFor(matchingIds[0]);
+            if (matched.length) keysToShow = matched;
+          }
+        }
+      }
+    } else {
+      keysToShow = [currentGameID + "-" + roundToRender];
+    }
 
     keysToShow.forEach((k) => {
       const raw = localStorage.getItem(k);
